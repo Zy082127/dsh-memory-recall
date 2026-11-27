@@ -17,7 +17,7 @@
 //   node scripts/verify-baseline.mjs --json
 //   node scripts/verify-baseline.mjs --ref v0.1.0-frozen --strict
 //
-// 退出码：0 全部通过 / 1 有文件不符 / 2 用法错误或基线不可读
+// 退出码：0 全部通过 / 1 有文件不符 / 2 用法错误、基线不可读或清单不完整
 
 import { createHash } from 'node:crypto'
 import { readFileSync, existsSync } from 'node:fs'
@@ -29,29 +29,126 @@ const DEFAULT_REF = 'v0.1.0-frozen'
 const MANIFEST_PATH = 'V0.1-FROZEN.md'
 
 /**
- * 从冻结记录里解析文件清单表。
- * 只认「| `path` | bytes | `64位hex` |」这种行，其余表格行忽略。
+ * 冻结记录里必须列出的文件数（V0.1-FROZEN.md §一：12 个文件）。
+ * 这是硬断言，不是「参考值」：少一条就必须失败。
+ * 原因（详见 docs/PHASE0-REPORT.md §八 F2）：清单是逐行正则过滤出来的，
+ * 一行被改坏（例如哈希少写一位）会被静默跳过；若只剩 11 条，旧实现照样打印
+ * 「11/11 通过」并退出 0 —— 校验强度无声下降，而结论仍显示"通过"。
+ */
+export const EXPECTED_FILES = 12
+
+const STRICT_ROW = /^\|\s*`([^`]+)`\s*\|\s*([\d,]+)\s*\|\s*`([0-9a-fA-F]{64})`\s*\|$/
+
+/** 把 `| a | b | c |` 拆成 ['a','b','c']；不是表格行返回 null。 */
+function tableCells(line) {
+  if (!line.startsWith('|') || !line.endsWith('|')) return null
+  return line
+    .split('|')
+    .slice(1, -1)
+    .map((s) => s.trim())
+}
+
+/**
+ * 判断一行「看起来想当清单行」但不符合严格格式（用于报错定位）。
+ * 只认「第一列被反引号整体包住，且后面出现数字或十六进制哈希」的行，
+ * 避免把 §三 / §六 那些普通表格行误判成损坏条目。
+ */
+function looksLikeManifestRow(line) {
+  const cells = tableCells(line)
+  if (cells === null || cells.length < 3) return null
+  if (!/^`[^`]+`$/.test(cells[0])) return null
+  const bytesLike = /^[\d,_*.\s]+$/.test(cells[1])
+  const hashLike = /`[0-9a-fA-F]{8,}`/.test(cells[2])
+  if (!bytesLike && !hashLike) return null
+  return cells
+}
+
+function describeMalformedRow(cells) {
+  if (cells.length !== 3) return `列数不符（期望 3 列，实际 ${cells.length} 列）`
+  if (!/^[\d,]+$/.test(cells[1])) return `字节列不是十进制数字：「${cells[1]}」`
+  const m = /^`([0-9a-fA-F]*)`$/.exec(cells[2])
+  if (m === null) return `SHA256 列不是反引号包裹的十六进制：「${cells[2]}」`
+  return `SHA256 长度不符（期望 64 位，实际 ${m[1].length} 位）`
+}
+
+/**
+ * 解析并体检冻结清单。
+ * @param {string} markdown
+ * @returns {{
+ *   entries: { file: string, bytes: number, sha256: string }[],
+ *   malformed: { line: number, text: string, reason: string }[],
+ *   duplicates: { line: number, file: string }[],
+ * }}
+ */
+export function lintFrozenManifest(markdown) {
+  if (typeof markdown !== 'string') throw new TypeError('manifest 必须是字符串')
+  const entries = []
+  const malformed = []
+  const duplicates = []
+  const seen = new Set()
+  const lines = markdown.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim()
+    const m = STRICT_ROW.exec(line)
+    if (m !== null) {
+      const file = m[1].trim()
+      if (seen.has(file)) {
+        duplicates.push({ line: i + 1, file })
+        continue
+      }
+      seen.add(file)
+      entries.push({
+        file,
+        bytes: Number(m[2].replace(/,/g, '')),
+        sha256: m[3].toLowerCase(),
+      })
+      continue
+    }
+    const loose = looksLikeManifestRow(line)
+    if (loose !== null) {
+      malformed.push({ line: i + 1, text: line, reason: describeMalformedRow(loose) })
+    }
+  }
+  return { entries, malformed, duplicates }
+}
+
+/**
+ * 只取清单条目（保持 v0.1 的返回形状，供既有调用方使用）。
+ * 注意：这个函数本身不做完整性断言，需要断言时用 assertManifestIntegrity。
  * @param {string} markdown
  * @returns {{ file: string, bytes: number, sha256: string }[]}
  */
 export function parseFrozenManifest(markdown) {
-  if (typeof markdown !== 'string') throw new TypeError('manifest 必须是字符串')
-  const row = /^\|\s*`([^`]+)`\s*\|\s*([\d,]+)\s*\|\s*`([0-9a-fA-F]{64})`\s*\|/
-  const out = []
-  const seen = new Set()
-  for (const line of markdown.split(/\r?\n/)) {
-    const m = row.exec(line.trim())
-    if (m === null) continue
-    const file = m[1].trim()
-    if (seen.has(file)) continue
-    seen.add(file)
-    out.push({
-      file,
-      bytes: Number(m[2].replace(/,/g, '')),
-      sha256: m[3].toLowerCase(),
-    })
+  return lintFrozenManifest(markdown).entries
+}
+
+function manifestError(message) {
+  const e = new Error(message)
+  e.manifest = true
+  return e
+}
+
+/**
+ * 清单完整性硬断言：损坏行 / 重复条目 / 条目数量不符，任一命中即抛错。
+ * 抛出的 Error 带 manifest=true，CLI 据此把退出码定为 2（基线不可读）。
+ * @param {ReturnType<typeof lintFrozenManifest>} lint
+ * @param {number} [expected]
+ */
+export function assertManifestIntegrity(lint, expected = EXPECTED_FILES) {
+  if (lint.malformed.length > 0) {
+    const detail = lint.malformed.map((m) => `第 ${m.line} 行（${m.reason}）`).join('；')
+    throw manifestError(`清单有 ${lint.malformed.length} 行条目损坏，无法确认覆盖全部 ${expected} 个文件：${detail}`)
   }
-  return out
+  if (lint.duplicates.length > 0) {
+    const detail = lint.duplicates.map((d) => `${d.file}（第 ${d.line} 行）`).join('；')
+    throw manifestError(`清单有重复条目：${detail}`)
+  }
+  if (lint.entries.length !== expected) {
+    const delta = expected - lint.entries.length
+    const how = delta > 0 ? `少 ${delta}` : `多 ${-delta}`
+    throw manifestError(`清单条目数不符：期望 ${expected} 个，实际 ${lint.entries.length} 个（${how}）`)
+  }
+  return lint.entries
 }
 
 /** CRLF → LF。冻结哈希的前提是 LF，所以比对前必须归一。 */
@@ -109,16 +206,17 @@ function refExists(repoRoot, ref) {
 
 /**
  * 执行一次校验。
- * @param {{ repoRoot: string, mode: 'ref'|'worktree', ref: string }} opts
+ * @param {{ repoRoot: string, mode: 'ref'|'worktree', ref: string, expect?: number }} opts
  */
 export function verifyBaseline(opts) {
   const repoRoot = opts.repoRoot
+  const expected = opts.expect ?? EXPECTED_FILES
   const manifestFile = join(repoRoot, MANIFEST_PATH)
   if (!existsSync(manifestFile)) {
     throw new Error(`找不到冻结记录：${manifestFile}`)
   }
-  const manifest = parseFrozenManifest(readFileSync(manifestFile, 'utf8'))
-  if (manifest.length === 0) throw new Error('冻结记录里没有解析到任何文件清单行')
+  // 先体检清单，再逐文件比对：清单本身不完整时，比对结果没有意义
+  const manifest = assertManifestIntegrity(lintFrozenManifest(readFileSync(manifestFile, 'utf8')), expected)
 
   let mode = opts.mode
   let effectiveRef = null
@@ -142,6 +240,7 @@ export function verifyBaseline(opts) {
     mode,
     ref: effectiveRef,
     requestedMode: opts.mode,
+    expected,
     total: results.length,
     passed: results.length - failed.length,
     failed: failed.length,
@@ -212,6 +311,7 @@ function printReport(summary) {
     )
   }
   console.log('-'.repeat(70))
+  console.log(`清单：${summary.total} 条（期望 ${summary.expected} 条）`)
   console.log(`通过 ${summary.passed}/${summary.total}`)
   if (summary.failed > 0) {
     console.log('')
@@ -247,7 +347,10 @@ const USAGE = `用法：node scripts/verify-baseline.mjs [--worktree] [--ref <ta
   --ref <r>   指定其他 ref（分支 / tag / commit）
   --json      输出 JSON，便于 CI 归档
   --root <d>  指定仓库根目录（默认取本脚本的上一级）
-  --strict    ref 不存在时直接失败，不降级到工作区`
+  --strict    ref 不存在时直接失败，不降级到工作区
+
+清单完整性：V0.1-FROZEN.md 必须恰好列出 ${EXPECTED_FILES} 个文件；
+条目缺失、重复或格式损坏一律判失败（退出码 2），不会降级为「N/N 通过」。`
 
 async function main(argv) {
   const opts = parseArgs(argv)
@@ -266,7 +369,8 @@ async function main(argv) {
   try {
     summary = verifyBaseline({ repoRoot, mode: opts.mode, ref: opts.ref })
   } catch (e) {
-    console.error(`校验无法开始：${e?.message ?? e}`)
+    // 清单不完整和「读不到仓库」是两类问题，分开报，便于定位
+    console.error(`${e?.manifest ? '冻结记录不完整' : '校验无法开始'}：${e?.message ?? e}`)
     return 2
   }
 

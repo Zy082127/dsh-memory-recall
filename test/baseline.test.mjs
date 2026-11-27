@@ -5,18 +5,22 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import {
+  EXPECTED_FILES,
+  assertManifestIntegrity,
   countCrlf,
   hashLF,
+  lintFrozenManifest,
   normalizeEol,
   parseFrozenManifest,
   verifyBaseline,
   verifyEntry,
 } from '../scripts/verify-baseline.mjs'
+import { makeBaselineFixture, manifestRow, renderManifest } from './helpers/baseline-fixture.mjs'
 
 const repoRoot = resolve(join(dirname(fileURLToPath(import.meta.url)), '..'))
 const manifest = parseFrozenManifest(readFileSync(join(repoRoot, 'V0.1-FROZEN.md'), 'utf8'))
@@ -180,3 +184,288 @@ describe('命令行入口', () => {
     assert.match(r.stderr, /校验无法开始/)
   })
 })
+
+// ─────────────────────────────────────────────────────────────────────────────
+// F2：清单完整性硬断言
+// 旧实现只有 `manifest.length === 0` 一道闸门，一行被改坏就静默少一条，
+// 结论仍显示「N/N 通过」。这批用例把「少一条必须失败」变成可回归的契约。
+// ─────────────────────────────────────────────────────────────────────────────
+
+const manifestText = readFileSync(join(repoRoot, 'V0.1-FROZEN.md'), 'utf8')
+
+/** 造一行合法清单记录（哈希为占位十六进制，不参与真实校验）。 */
+const fakeRow = (i, over = {}) => ({
+  file: `f${i}.txt`,
+  bytes: 10,
+  sha256: String(i % 10).repeat(64),
+  ...over,
+})
+const twelveRows = () => Array.from({ length: 12 }, (_, i) => fakeRow(i + 1))
+const manifestOf = (rows) => renderManifest(rows)
+
+describe('清单完整性硬断言（F2）', () => {
+  it(`EXPECTED_FILES 为 ${EXPECTED_FILES}，且真实清单恰好满足`, () => {
+    assert.equal(EXPECTED_FILES, 12)
+    const lint = lintFrozenManifest(manifestText)
+    assert.equal(lint.entries.length, EXPECTED_FILES)
+    assert.doesNotThrow(() => assertManifestIntegrity(lint))
+  })
+
+  it('真实清单没有损坏行 / 重复条目（防误报）', () => {
+    const lint = lintFrozenManifest(manifestText)
+    assert.deepEqual(lint.malformed, [])
+    assert.deepEqual(lint.duplicates, [])
+  })
+
+  it('少一条 → 失败，并说明差额', () => {
+    const lint = lintFrozenManifest(manifestOf(twelveRows().slice(0, 11)))
+    assert.throws(() => assertManifestIntegrity(lint), /清单条目数不符：期望 12 个，实际 11 个（少 1）/)
+  })
+
+  it('多一条 → 失败', () => {
+    const lint = lintFrozenManifest(manifestOf([...twelveRows(), fakeRow(99)]))
+    assert.throws(() => assertManifestIntegrity(lint), /实际 13 个（多 1）/)
+  })
+
+  it('空清单 → 失败（不允许 0/0 通过）', () => {
+    const lint = lintFrozenManifest(manifestOf([]))
+    assert.throws(() => assertManifestIntegrity(lint), /期望 12 个，实际 0 个（少 12）/)
+  })
+
+  it('SHA256 少一位 → 定位到行号并说明位数', () => {
+    const rows = twelveRows()
+    rows[3] = { ...rows[3], sha256: rows[3].sha256.slice(0, 63) }
+    const lint = lintFrozenManifest(manifestOf(rows))
+    assert.equal(lint.entries.length, 11) // 坏行不会被当成合法条目
+    assert.equal(lint.malformed.length, 1)
+    assert.match(lint.malformed[0].reason, /第 3 行|长度不符|63 位/)
+    assert.throws(() => assertManifestIntegrity(lint), /条目损坏/)
+  })
+
+  it('字节列不是数字 → 判定为损坏行', () => {
+    const rows = twelveRows()
+    rows[0] = { ...rows[0], bytes: '9,4x1' }
+    const lint = lintFrozenManifest(manifestOf(rows))
+    assert.equal(lint.malformed.length, 1)
+    assert.match(lint.malformed[0].reason, /字节列不是十进制数字/)
+    assert.throws(() => assertManifestIntegrity(lint), /条目损坏/)
+  })
+
+  it('重复条目 → 失败', () => {
+    const rows = twelveRows()
+    const lint = lintFrozenManifest(manifestOf([...rows, rows[0]]))
+    assert.equal(lint.entries.length, 12)
+    assert.equal(lint.duplicates.length, 1)
+    assert.throws(() => assertManifestIntegrity(lint), /重复条目：f1\.txt/)
+  })
+
+  it('不把冻结记录里其他表格行误判成损坏条目', () => {
+    const text = [
+      '| 验收报告 v4 | 工作区 `memory-recall-v0.1-acceptance.md` | `6741a42c65e6e7eb7c1535c50d552275131749b801b24581e3b42980cb3e1438` |',
+      '| 全量备份 | `/sdcard/Download/x.tar.gz` | `a41c4e2384fece6375effcc9982c894c8ced38c17d3d9f1b0e9ec3997a26e453`（335,371,049 B） |',
+      '| 问题 | 表现 | 数据 |',
+      manifestOf(twelveRows()).split('\n')[4],
+    ].join('\n')
+    const lint = lintFrozenManifest(text)
+    assert.deepEqual(lint.malformed, [])
+    assert.equal(lint.entries.length, 1)
+  })
+
+  it('真实记录被删掉一行 → 整体校验拒绝开始（不是 11/11 通过）', () => {
+    const lines = manifestText.split('\n')
+    const idx = lines.findIndex((l) => l.includes('lib/db.js'))
+    const broken = [...lines.slice(0, idx), ...lines.slice(idx + 1)].join('\n')
+    const lint = lintFrozenManifest(broken)
+    assert.equal(lint.entries.length, 11)
+    assert.throws(() => assertManifestIntegrity(lint), /期望 12 个，实际 11 个/)
+  })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// F3：CLI 失败路径端到端
+// 用 os.tmpdir() 里的合成仓库证明：真出问题时，退出码与失败计数确实是对的。
+// 夹具自身先跑一遍「全对→0」，确保失败用例的红色不来自夹具缺陷。
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('CLI 失败路径端到端（F3）', () => {
+  const script = join(repoRoot, 'scripts', 'verify-baseline.mjs')
+  const runCli = (root, ...args) =>
+    spawnSync(process.execPath, [script, '--worktree', '--root', root, ...args], {
+      encoding: 'utf8',
+      cwd: repoRoot,
+    })
+
+  /** 跑一次并返回 { status, stdout, stderr, json }。 */
+  const runJson = (root) => {
+    const r = runCli(root, '--json')
+    let json = null
+    try {
+      json = JSON.parse(r.stdout)
+    } catch {
+      json = null
+    }
+    return { ...r, json }
+  }
+
+  it('合成夹具本身 12/12 通过 → 退出 0（失败用例的红色不来自夹具）', () => {
+    const fx = makeBaselineFixture()
+    try {
+      const r = runJson(fx.root)
+      assert.equal(r.status, 0, r.stderr)
+      assert.equal(r.json.total, 12)
+      assert.equal(r.json.failed, 0)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('篡改一个文件 → 退出 1，失败计数为 1', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.write('pkg/file01.txt', 'tampered content\n')
+      const r = runJson(fx.root)
+      assert.equal(r.status, 1, `期望退出码 1，实际 ${r.status}`)
+      assert.equal(r.json.failed, 1)
+      assert.equal(r.json.passed, 11)
+      const bad = r.json.results.find((x) => x.file === 'pkg/file01.txt')
+      assert.equal(bad.status, 'hash-mismatch')
+      assert.notEqual(bad.actualSha, bad.sha256)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('失败时的文本输出要点明文件与结论', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.write('pkg/file02.txt', 'tampered content\n')
+      const r = runCli(fx.root)
+      assert.equal(r.status, 1)
+      assert.match(r.stdout, /通过 11\/12/)
+      assert.match(r.stdout, /✗ pkg\/file02\.txt/)
+      assert.match(r.stdout, /结论：存在不一致，停止后续操作。/)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('文件被删 → 退出 1，状态为 missing', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.remove('pkg/file03.txt')
+      const r = runJson(fx.root)
+      assert.equal(r.status, 1)
+      assert.equal(r.json.failed, 1)
+      assert.equal(r.json.results.find((x) => x.file === 'pkg/file03.txt').status, 'missing')
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('两个文件坏掉 → 失败计数为 2（不是"有一处就停"）', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.write('pkg/file04.txt', 'x\n')
+      fx.remove('pkg/file05.txt')
+      const r = runJson(fx.root)
+      assert.equal(r.status, 1)
+      assert.equal(r.json.failed, 2)
+      assert.equal(r.json.passed, 10)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('清单少一条 → 退出 2，拒绝开始校验', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.setManifest(fx.rows.slice(0, 11))
+      const r = runCli(fx.root)
+      assert.equal(r.status, 2)
+      assert.match(r.stderr, /冻结记录不完整/)
+      assert.match(r.stderr, /期望 12 个，实际 11 个/)
+      assert.equal(r.stdout, '')
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('清单某行哈希被截断 → 退出 2，报出行号与位数', () => {
+    const fx = makeBaselineFixture()
+    try {
+      const rows = fx.rows.map((r, i) => (i === 5 ? { ...r, sha256: r.sha256.slice(0, 60) } : r))
+      fx.setManifest(rows)
+      const r = runCli(fx.root)
+      assert.equal(r.status, 2)
+      assert.match(r.stderr, /条目损坏/)
+      assert.match(r.stderr, /60 位/)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('清单缺一整行且文件仍在 → 退出 2（不是 11/11 通过）', () => {
+    const fx = makeBaselineFixture()
+    try {
+      fx.setManifest(fx.rows.filter((r) => r.file !== 'pkg/file07.txt'))
+      const r = runCli(fx.root)
+      assert.equal(r.status, 2)
+      assert.doesNotMatch(r.stdout, /通过 11\/11/)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('清单文件不存在 → 退出 2', () => {
+    const fx = makeBaselineFixture({ manifest: false })
+    try {
+      const r = runCli(fx.root)
+      assert.equal(r.status, 2)
+      assert.match(r.stderr, /找不到冻结记录/)
+    } finally {
+      fx.cleanup()
+    }
+  })
+
+  it('清单被截断成半行 → 退出 2（不静默跳过）', () => {
+    const fx = makeBaselineFixture()
+    try {
+      const rows = fx.rows
+      const text = renderManifest(rows).replace(/\n$/, '')
+      const broken = text.replace(/(\| `pkg\/file06\.txt` \| \d+ \| `[0-9a-f]{64}` \|)/, '| `pkg/file06.txt` | 9 | `abc')
+      assert.notEqual(broken, text, '替换没生效，夹具失效')
+      fx.write('V0.1-FROZEN.md', broken)
+      const r = runCli(fx.root)
+      assert.equal(r.status, 2)
+    } finally {
+      fx.cleanup()
+    }
+  })
+})
+
+describe('夹具辅助函数自检', () => {
+  it('manifestRow 的字节数按 LF 计算，与 hashLF 口径一致', () => {
+    const row = manifestRow('a.txt', 'a\nb\n')
+    assert.equal(row.bytes, 4)
+    assert.equal(row.sha256, hashLF(Buffer.from('a\nb\n')))
+  })
+
+  it('千分位不会破坏解析（9,481 这种写法）', () => {
+    const big = 'x'.repeat(9481)
+    const row = { file: 'big.txt', bytes: 9481, sha256: hashLF(Buffer.from(big)) }
+    assert.match(renderManifest([row]), /\| 9,481 \|/)
+    const lint = lintFrozenManifest(renderManifest([row]))
+    assert.equal(lint.entries[0].bytes, 9481)
+  })
+
+  it('合成目录建在 os.tmpdir()，不在仓库里', () => {
+    const fx = makeBaselineFixture()
+    try {
+      assert.equal(fx.root.startsWith(repoRoot), false)
+      assert.equal(fx.root.includes('memory-recall-baseline-'), true)
+    } finally {
+      fx.cleanup()
+    }
+  })
+})
+

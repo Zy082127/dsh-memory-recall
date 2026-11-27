@@ -9,8 +9,10 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import {
+  cleanupAllTempDirs,
   createMemoryDb,
   diffTree,
+  liveTempCount,
   makeTempWorkspace,
   readMeowSession,
   snapshotTree,
@@ -129,12 +131,17 @@ describe('WAL 生命周期（v0.1 shm 闸门的外部依赖）', () => {
 
   it('最后一个连接关闭后 -wal / -shm 被删除（这就是 no-shm 的来源）', () => {
     const ws = makeTempWorkspace()
-    const { close } = createMemoryDb(ws.dbPath)
-    close()
-    const s = walState(ws.dbPath)
-    assert.equal(s.db, true)
-    assert.equal(s.wal, false)
-    assert.equal(s.shm, false)
+    try {
+      const { close } = createMemoryDb(ws.dbPath)
+      close()
+      const s = walState(ws.dbPath)
+      assert.equal(s.db, true)
+      assert.equal(s.wal, false)
+      assert.equal(s.shm, false)
+    } finally {
+      // F5：这条用例原先漏了 cleanup，每跑一次就往系统盘留一个 48 KB 目录
+      ws.cleanup()
+    }
   })
 })
 
@@ -230,5 +237,41 @@ describe('目录快照（零写入回归的地基）', () => {
     } finally {
       ws.cleanup()
     }
+  })
+})
+
+describe('临时目录兜底清理（F5 的回归守门）', () => {
+  it('用例在 cleanup 之前抛错时，目录仍在册，可被兜底回收', () => {
+    const before = liveTempCount()
+    let created = null
+    assert.throws(() => {
+      created = makeTempWorkspace()
+      throw new Error('模拟用例在 cleanup 之前失败')
+    }, /模拟用例在 cleanup 之前失败/)
+    assert.equal(liveTempCount(), before + 1)
+    assert.equal(existsSync(created.root), true)
+
+    assert.ok(cleanupAllTempDirs() >= 1)
+    assert.equal(existsSync(created.root), false)
+    assert.equal(liveTempCount(), 0)
+  })
+
+  it('重复 cleanup 不抛错，且不误删别的工作区', () => {
+    const a = makeTempWorkspace()
+    const b = makeTempWorkspace()
+    try {
+      a.cleanup()
+      a.cleanup()
+      assert.equal(existsSync(a.root), false)
+      assert.equal(existsSync(b.root), true)
+      assert.equal(liveTempCount(), 1)
+    } finally {
+      b.cleanup()
+    }
+    assert.equal(liveTempCount(), 0)
+  })
+
+  it('全部用例跑完，登记表归零（= 系统盘无残留）', () => {
+    assert.equal(liveTempCount(), 0)
   })
 })

@@ -40,11 +40,21 @@ jobs:
       - name: 环境信息
         run: node -e "console.log(process.version, process.platform, process.arch)"
 
+      # F1 修复：这里原先还有一步 `verify-baseline --worktree`，已删除。
+      # 原因：Phase 1 的第一步就是改 lib/db.js，--worktree 必然返回 hash-mismatch，
+      # 于是每个 push 都会红。校验工作区的用途只在 Phase 0（证明没动冻结文件）。
+      # 现在只校验 tag 快照，语义是「基线快照完整性」，与 v0.2 改了什么解耦。
+      #
+      # F4（暂不启用 --strict）：目前 v0.1.0-frozen 只在本地，未推送。tag 缺失时
+      # 脚本会降级到 worktree 并打告警，退出码仍为 0。
+      # 启用条件（两条都满足才加 --strict）：
+      #   1) `git ls-remote --tags origin v0.1.0-frozen` 能查到 tag；
+      #   2) 该 tag 解引用后为 000ecf2（= 本地 v0.1.0-frozen 指向的提交）。
+      # 未满足就加 --strict，CI 会在每次 push 上因为「tag 不存在」直接失败。
+      # 注意：进入 Phase 1 后若 tag 仍未推送，降级后的 worktree 校验会失败（红），
+      # 所以届时 --strict 反而能把「tag 丢失」报成明确原因而不是误导性的哈希不符。
       - name: 冻结基线校验（git ref v0.1.0-frozen）
-        run: node scripts/verify-baseline.mjs
-
-      - name: 冻结基线校验（当前工作区）
-        run: node scripts/verify-baseline.mjs --worktree
+        run: node scripts/verify-baseline.mjs --ref v0.1.0-frozen
 
       - name: 单元测试
         run: node scripts/run-tests.mjs

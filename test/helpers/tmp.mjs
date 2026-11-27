@@ -25,6 +25,46 @@ import { DatabaseSync } from 'node:sqlite'
 /** v0.1 召回的四层（lib/db.js:11）。 */
 export const LEVELS = ['fact', 'lesson', 'topic', 'rules']
 
+// ── 临时目录登记表 ────────────────────────────────────────────────────────────
+// 每个用例自己 try/finally 清理是主路径；这里是兜底：万一断言在 finally 之前
+// 就抛出，或者新加的用例忘了写 cleanup，进程退出时仍然不会往系统盘留垃圾。
+// 见 docs/PHASE0-REPORT.md §八 F5。
+const LIVE_ROOTS = new Set()
+
+/** 登记一个由测试创建的临时根目录。 */
+export function registerTempRoot(root) {
+  LIVE_ROOTS.add(root)
+  return root
+}
+
+/** 某个临时根目录已被清理，从登记表移除。 */
+export function releaseTempRoot(root) {
+  LIVE_ROOTS.delete(root)
+}
+
+/** 当前仍在台账里（尚未清理）的临时根目录数量。 */
+export function liveTempCount() {
+  return LIVE_ROOTS.size
+}
+
+/** 强制回收全部登记在册的临时根目录，返回回收个数。 */
+export function cleanupAllTempDirs() {
+  let removed = 0
+  for (const root of [...LIVE_ROOTS]) {
+    try {
+      rmSync(root, { recursive: true, force: true })
+      removed++
+    } catch {
+      /* 已被别处删掉或正被占用，忽略 */
+    }
+    LIVE_ROOTS.delete(root)
+  }
+  return removed
+}
+
+// 进程退出（无论用例通过与否）时兜底回收
+process.once('exit', cleanupAllTempDirs)
+
 const COLUMNS = `
   id TEXT PRIMARY KEY,
   title TEXT,
@@ -42,7 +82,7 @@ const COLUMNS = `
  * @param {{ prefix?: string }} [opts]
  */
 export function makeTempWorkspace(opts = {}) {
-  const root = mkdtempSync(join(tmpdir(), opts.prefix ?? 'memory-recall-test-'))
+  const root = registerTempRoot(mkdtempSync(join(tmpdir(), opts.prefix ?? 'memory-recall-test-')))
   const meowDir = join(root, '.dsh-meow')
   const homeDir = join(root, 'meow-home')
   const stateDir = join(root, 'state')
@@ -52,6 +92,7 @@ export function makeTempWorkspace(opts = {}) {
   mkdirSync(join(homeDir, 'trusted-workspaces'), { recursive: true })
   mkdirSync(stateDir, { recursive: true })
   mkdirSync(workspace, { recursive: true })
+  let cleaned = false
   return {
     root,
     workspace,
@@ -60,7 +101,10 @@ export function makeTempWorkspace(opts = {}) {
     stateDir,
     dbPath: join(meowDir, 'memory.db'),
     cleanup() {
+      if (cleaned) return
+      cleaned = true
       rmSync(root, { recursive: true, force: true })
+      releaseTempRoot(root)
     },
   }
 }
