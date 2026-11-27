@@ -130,14 +130,17 @@ node scripts/run-tests.mjs --filter infra   # 只跑路径含 infra 的
 - 只有 `permissions: contents: read`，无任何发布/写入步骤。
 - 覆盖率步骤只在 ubuntu + node 24 跑，不设门槛（Phase 1 起才开始守 `lib/` 覆盖率）。
 - **基线步骤只跑 `--ref v0.1.0-frozen`**（§八 F1）：原先行一步 `--worktree`，Phase 1 改 `lib/db.js` 后会必然变红，已删除。
-- **未加 `--strict`**（§八 F4）：tag 目前只在本地。启用条件见 §八。
-- **前置条件**：`v0.1.0-frozen` 尚未推送（本机无 GitHub 凭据）。推送前 ref 步骤会降级到 worktree 并告警，Phase 0 阶段不红。
+- **已启用 `--strict`**（§八 F4）：远端 tag 复核与首轮四组合全绿后方才加上，tag 缺失不再降级。
+- **推送已完成**：`v0.1.0-frozen` → 远端解引用 `000ecf2`；`v0.2-dev` → `f73e1e9`（首轮 CI run `45945150149` 四组合全绿）。
 
-推送命令（需你执行）：
+推送记录（2026-11-27，已执行）：
 
 ```
-git push origin v0.1.0-frozen v0.2-dev
+git push origin refs/tags/v0.1.0-frozen    # 远端 ^{} → 000ecf2febd8c872da3365bdcc6f321a70fe02f9
+git push -u origin v0.2-dev                # 远端 → f73e1e9
 ```
+
+首轮结果：run `45945150149`（head `f73e1e9`）—— `node 22 / ubuntu-latest`、`node 22 / windows-latest`、`node 24 / ubuntu-latest`、`node 24 / windows-latest` 四个 job 全部 `success`，各步骤（含「冻结基线校验」与「单元测试」）均 `SUCCESS`。
 
 ---
 
@@ -180,15 +183,29 @@ git push origin v0.1.0-frozen v0.2-dev
 
 覆盖的失败形态：单文件篡改（`1`）、文件删除（`1`、`missing`）、两处同时坏（`1`、计数 `2`）、清单少一条（`2`）、哈希截断（`2`）、清单缺失（`2`）、清单被截成半行（`2`）。
 
-### F4 启用条件（现在不启用）
+### F4 启用条件 → 已启用（2026-11-27）
 
-要在 CI 的基线步骤后加 `--strict`，必须**同时**满足：
+原定两个条件必须**同时**满足才加 `--strict`：
 
 1. 远端存在 tag：`git ls-remote --tags origin v0.1.0-frozen` 有输出；
 2. 该 tag 解引用为 `000ecf2`（与本地 `v0.1.0-frozen^{commit}` 一致）。
 
 顺序不能反：tag 未推送就先加 `--strict`，CI 会在每次 push 上因「ref 不存在」直接失败。
 
-补充一条与 F1 相关的联动事实：进入 Phase 1 后若 tag 仍未推送，降级后的 worktree 校验本身就会失败（红）。那时 `--strict` 的价值是把「tag 丢失」报成明确原因，而不是让日志显示成一片哈希不符。
+**实测结果（两条均满足，故已启用）：**
 
-本阶段未执行任何推送，tag 仍只在本地。
+```
+$ git ls-remote --tags origin "v0.1.0-frozen*"
+a3dbf8911e503a77e096125818d2d5d08c5acc99        refs/tags/v0.1.0-frozen
+000ecf2febd8c872da3365bdcc6f321a70fe02f9        refs/tags/v0.1.0-frozen^{}   ← 条件 2 满足
+```
+
+外加前置条件「首轮四组合全绿」也已满足（run `45945150149`）。因此基线步骤改为：
+
+```
+node scripts/verify-baseline.mjs --ref v0.1.0-frozen --strict
+```
+
+语义变化：tag 缺失时不再静默降级为「校验工作区」，而是直接退出 2 并报出 `ref … 不存在，且指定了 --strict`。这正是 F4 想要的结果——「tag 丢失」与「文件被改」会被区分开，不会混成一片哈希不符。
+
+补充一条与 F1 相关的联动事实：进入 Phase 1 后若 tag 意外丢失，`--strict` 让失败原因一眼可辨；没有它，日志会显示成 12 个文件全部哈希不符，极易误导。
