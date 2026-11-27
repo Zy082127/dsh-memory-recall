@@ -1,0 +1,54 @@
+name: test
+
+# Phase 0 基建（docs/PLAN-v0.2.md）：只跑测试与冻结基线校验，不做任何发布。
+# 安全约束：不发布 npm 包、不推送制品、不合并分支、不写任何外部资源。
+
+on:
+  push:
+    branches: [v0.2-dev, main]
+  pull_request:
+    branches: [v0.2-dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [22, 24]
+    steps:
+      # fetch-depth: 0 是必需的：verify-baseline 默认读 v0.1.0-frozen 这个 tag 的
+      # git 对象。浅克隆拿不到 tag，脚本会降级到工作区校验（不报错，但强度下降）。
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: 环境信息
+        run: node -e "console.log(process.version, process.platform, process.arch)"
+
+      - name: 冻结基线校验（git ref v0.1.0-frozen）
+        run: node scripts/verify-baseline.mjs
+
+      - name: 冻结基线校验（当前工作区）
+        run: node scripts/verify-baseline.mjs --worktree
+
+      - name: 单元测试
+        run: node scripts/run-tests.mjs
+
+      - name: 覆盖率（不设门槛，仅归档）
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        run: node scripts/run-tests.mjs --coverage

@@ -1,0 +1,36 @@
+# 统一换行符策略
+#
+# 背景（见 docs/ANALYSIS-v0.2.md §一）：
+# v0.1 冻结记录里的 SHA256 是在 LF 环境下算的。Windows 上 core.autocrlf=true
+# 会把检出内容转成 CRLF，导致 12 个文件的哈希全部对不上，冻结校验不可用。
+#
+# 规则：仓库内一律以 LF 存储、以 LF 检出。这样任何平台 clone 下来，
+# `node scripts/verify-baseline.mjs` 都能直接命中冻结哈希。
+# 注意：本文件不会重写历史，也不会立刻改变已检出文件；下次 checkout 生效。
+
+* text=auto eol=lf
+
+# 文本：显式声明，避免依赖平台的 auto 判断
+*.js        text eol=lf
+*.mjs       text eol=lf
+*.cjs       text eol=lf
+*.json      text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.md        text eol=lf
+*.svg       text eol=lf
+*.txt       text eol=lf
+
+# 二进制：禁止任何转换
+*.db        binary
+*.sqlite    binary
+*.sqlite3   binary
+*.wal       binary
+*.shm       binary
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.zip       binary
+*.gz        binary
