@@ -4,9 +4,10 @@
 // 自检不通过（拿不到公开的 createUserMessage）时全程静默，绝不注入。
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { closeAll, loadEntries, openReadOnly, readSkipInject } from './lib/db.js'
 import { dshHome, resolveMeowHome } from './lib/home.js'
+import { readMemory } from './lib/memory.js'
 import { plan } from './lib/recall.js'
+import { sweepStaleSnapshots } from './lib/snapshot.js'
 import { appendRecallLog, readSessionState, writeSessionState } from './lib/state.js'
 import { checkTrust } from './lib/trust.js'
 
@@ -116,8 +117,13 @@ export async function apply(ctx) {
     }
   }
 
-  // 卸载时关闭全部只读连接。
-  ctx.effect(() => () => closeAll())
+  // v0.2：读取连接用完即关（见 lib/memory.js），不再需要卸载钩子。
+  // 这里改为启动时清扫上一次进程崩溃可能留下的快照残骸（无 ok 标记或超过 24h）。
+  try {
+    sweepStaleSnapshots()
+  } catch {
+    /* 清扫失败不影响加载 */
+  }
 
   ctx.on(
     'agent/pre-step',
@@ -150,16 +156,29 @@ export async function apply(ctx) {
           return decision
         }
 
-        // 2) 只读开库（方案 A：无 -shm 就不开）
-        const opened = openReadOnly(workspace)
-        if (!opened.ok) {
-          appendRecallLog(stateDir, { at: Date.now(), stage: 'skip', sid, reason: `db:${opened.reason}` })
+        // 2) 统一读取：Live → Snapshot → 受限 Direct（见 lib/memory.js）
+        //    失败时 attempts 里带着每种模式的原因，便于事后归因。
+        const read = readMemory(workspace, { sessionId })
+        if (!read.ok) {
+          appendRecallLog(stateDir, {
+            at: Date.now(),
+            stage: 'skip',
+            sid,
+            reason: `read:${read.reason}`,
+            attempts: read.attempts,
+          })
           return decision
         }
 
-        // 3) 会话级"停止读入"开关
-        if (readSkipInject(opened.conn, sessionId)) {
-          appendRecallLog(stateDir, { at: Date.now(), stage: 'skip', sid, reason: 'skip-inject' })
+        // 3) 会话级"停止读入"开关（在同一个读事务里取出）
+        if (read.skipInject) {
+          appendRecallLog(stateDir, {
+            at: Date.now(),
+            stage: 'skip',
+            sid,
+            reason: 'skip-inject',
+            mode: read.mode,
+          })
           return decision
         }
 
@@ -182,17 +201,10 @@ export async function apply(ctx) {
           return decision
         }
 
-        // 5) 读候选（四层 active）
-        const loaded = loadEntries(opened.conn)
-        if (!loaded.ok) {
-          appendRecallLog(stateDir, { at: Date.now(), stage: 'skip', sid, reason: `read:${loaded.reason}` })
-          return decision
-        }
-
-        // 6) 打分与预算
+        // 5) 打分与预算（候选来自上面的统一读取）
         const queryText = textOfUserMessage(userMsgs[userMsgs.length - 1])
         const result = plan({
-          rows: loaded.rows,
+          rows: read.rows,
           queryText,
           currentProject: readCurrentProject(workspace, sessionId),
           currentSession: sessionId,
@@ -206,6 +218,7 @@ export async function apply(ctx) {
             at: Date.now(),
             stage: 'empty',
             sid,
+            mode: read.mode,
             candidates: result.candidates,
             ms: Date.now() - t0,
           })
@@ -239,6 +252,9 @@ export async function apply(ctx) {
           scores: result.items.map((i) => Math.round(i.score * 1000) / 1000),
           chars: result.chars,
           candidates: result.candidates,
+          mode: read.mode,
+          freshness: read.diagnostics?.freshness ?? null,
+          copyAgeMs: read.age?.copyAgeMs ?? null,
           ms: Date.now() - t0,
         })
 

@@ -111,13 +111,34 @@ describe('单文件判定', () => {
   })
 })
 
+// ── v0.2 实施阶段允许变更的冻结文件白名单 ────────────────────────────────────
+// Phase 0 的前提是「工作区与 v0.1 逐字节一致」，用来证明基建没有误改。
+// 进入 v0.2 实施后该前提自然失效：入口必须改。于是把断言换成更强的形式——
+// 「只允许白名单内的文件变化，其余 11 个仍必须逐字节一致」，并且
+// 「白名单必须精确」：名单里的文件若已不再变化，说明名单过期，同样要报错。
+//
+// 规则：只增不减；每加一条都要在此写明原因。
+const V0_2_TOUCHED = new Set([
+  'index.js', // v0.2 接入统一读取接口 readMemory（lib/memory.js），必须改入口
+])
+
 describe('端到端校验', () => {
-  it('工作区 12/12 通过（v0.2 尚未改动冻结文件）', () => {
+  it('工作区校验：白名单外的冻结文件必须逐字节一致，且白名单精确', () => {
     const summary = verifyBaseline({ repoRoot, mode: 'worktree', ref: 'v0.1.0-frozen' })
     assert.equal(summary.total, 12)
-    assert.equal(summary.failed, 0, JSON.stringify(summary.results.filter((r) => r.failed ?? false)))
-    for (const r of summary.results) {
-      assert.ok(['ok', 'ok-crlf'].includes(r.status), `${r.file}: ${r.status}`)
+
+    const changed = summary.results.filter((r) => !['ok', 'ok-crlf'].includes(r.status))
+    const unexpected = changed.filter((r) => !V0_2_TOUCHED.has(r.file))
+    assert.deepEqual(
+      unexpected.map((r) => `${r.file}:${r.status}`),
+      [],
+      '白名单之外的冻结文件不得被改动',
+    )
+
+    // 白名单必须精确：列了却没变，说明名单过期
+    const actuallyChanged = new Set(changed.map((r) => r.file))
+    for (const file of V0_2_TOUCHED) {
+      assert.ok(actuallyChanged.has(file), `白名单条目 ${file} 已不再变化，应从名单移除`)
     }
   })
 
@@ -133,7 +154,9 @@ describe('端到端校验', () => {
     const summary = verifyBaseline({ repoRoot, mode: 'ref', ref: 'refs/heads/does-not-exist-xyz' })
     assert.equal(summary.requestedMode, 'ref')
     assert.equal(summary.mode, 'worktree')
-    assert.equal(summary.failed, 0)
+    // 降级后按工作区判定：失败项应恰好是白名单（v0.2 已改入口）
+    const failedFiles = summary.results.filter((r) => !['ok', 'ok-crlf'].includes(r.status)).map((r) => r.file)
+    assert.deepEqual(failedFiles.sort(), [...V0_2_TOUCHED].sort())
   })
 
   it('篡改一个字节必须被抓到', () => {
@@ -151,13 +174,19 @@ describe('命令行入口', () => {
       cwd: repoRoot,
     })
 
-  it('--worktree --json 输出可解析且通过', () => {
+  it('--worktree --json 输出可解析，失败项恰好是白名单', () => {
     const r = cli('--worktree', '--json')
-    assert.equal(r.status, 0, r.stderr)
     const parsed = JSON.parse(r.stdout)
     assert.equal(parsed.mode, 'worktree')
     assert.equal(parsed.total, 12)
-    assert.equal(parsed.failed, 0)
+
+    const failedFiles = parsed.results
+      .filter((x) => !['ok', 'ok-crlf'].includes(x.status))
+      .map((x) => x.file)
+    assert.deepEqual(failedFiles.sort(), [...V0_2_TOUCHED].sort())
+    assert.equal(parsed.failed, V0_2_TOUCHED.size)
+    // 有失败项时退出码必须非 0，否则 CI 会漏掉
+    assert.notEqual(r.status, 0, '工作区存在变更时不得返回 0')
   })
 
   it('默认模式（ref）退出码 0', () => {

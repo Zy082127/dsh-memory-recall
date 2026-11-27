@@ -119,7 +119,9 @@ export function createMemoryDb(dbPath, opts = {}) {
   const levels = opts.levels ?? LEVELS
   mkdirSync(dirname(dbPath), { recursive: true })
   const db = new DatabaseSync(dbPath)
-  db.exec('PRAGMA journal_mode = WAL')
+  // journalMode 可覆盖：Direct 分支需要非 WAL（DELETE）的合成库。
+  // 默认仍是 WAL，保证既有用例行为不变。
+  db.exec(`PRAGMA journal_mode = ${opts.journalMode ?? 'WAL'}`)
   for (const level of levels) {
     db.exec(`CREATE TABLE IF NOT EXISTS ${level} (${COLUMNS})`)
   }
