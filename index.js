@@ -4,6 +4,7 @@
 // 自检不通过（拿不到公开的 createUserMessage）时全程静默，绝不注入。
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { loadConfig } from './lib/config.js'
 import { closeAll, loadEntries, openReadOnly, readSkipInject } from './lib/db.js'
 import { dshHome, resolveMeowHome } from './lib/home.js'
 import { plan } from './lib/recall.js'
@@ -12,10 +13,6 @@ import { checkTrust } from './lib/trust.js'
 
 export const name = 'memory-recall'
 
-const ENABLED = true
-const MAX_ITEMS = 3
-const MAX_CHARS = 900
-const MIN_REL = 0.45
 const SOURCE_KIND = 'memory-recall'
 /** 五项目检：与宿主 message 工厂的契约逐项对齐。 */
 export function passesFactoryContract(message) {
@@ -63,6 +60,7 @@ function textOfUserMessage(message) {
 export async function apply(ctx) {
   const stateDir = join(dshHome(), 'storages', 'memory-recall')
   const meowHome = resolveMeowHome()
+  const cfg = loadConfig(stateDir)
 
   // ---- 启动自检：模块解析 + 导出可调用 + 真调一次的五项契约 ----
   const factory = {
@@ -103,7 +101,7 @@ export async function apply(ctx) {
     factory,
     meowHome,
     stateDir,
-    limits: { maxItems: MAX_ITEMS, maxChars: MAX_CHARS, minRel: MIN_REL },
+    limits: cfg,
   })
 
   if (!factory.verified) {
@@ -125,7 +123,7 @@ export async function apply(ctx) {
       const decision = await next()
       const t0 = Date.now()
       try {
-        if (!ENABLED || !factory.verified) return decision
+        if (!cfg.enabled || !factory.verified) return decision
         if (decision?.kind !== 'enter') return decision
 
         const { agent, signal } = payload ?? {}
@@ -166,6 +164,7 @@ export async function apply(ctx) {
         // 4) 去重：meow seen + 自己的 state + 模型可见历史
         const excluded = new Set()
         for (const id of readMeowInjected(workspace, sessionId)) excluded.add(id)
+        for (const id of cfg.blockedIds) excluded.add(id)
         const own = readSessionState(stateDir, sessionId)
         for (const id of own.injected) excluded.add(id)
 
@@ -190,7 +189,16 @@ export async function apply(ctx) {
         }
 
         // 6) 打分与预算
-        const queryText = textOfUserMessage(userMsgs[userMsgs.length - 1])
+        // 查询 = 最新用户消息 + 最近 contextTurns 条更早的用户消息（短追问也能带上话题）。
+        const recentUser = []
+        try {
+          const hist = typeof agent?.session?.deriveMessages === 'function' ? agent.session.deriveMessages() : []
+          for (const m of hist) if (m?.source?.kind === 'user') recentUser.push(textOfUserMessage(m))
+        } catch {
+          /* 读不到历史就只用本轮 */
+        }
+        const earlier = cfg.contextTurns > 0 ? recentUser.slice(-cfg.contextTurns) : []
+        const queryText = [textOfUserMessage(userMsgs[userMsgs.length - 1]), ...earlier.reverse()].join(' ')
         const result = plan({
           rows: loaded.rows,
           queryText,
@@ -198,7 +206,7 @@ export async function apply(ctx) {
           currentSession: sessionId,
           excludedIds: excluded,
           now: Date.now(),
-          limits: { maxItems: MAX_ITEMS, maxChars: MAX_CHARS, minRel: MIN_REL },
+          limits: cfg,
         })
 
         if (result.items.length === 0) {
@@ -236,6 +244,7 @@ export async function apply(ctx) {
           sid,
           ids: result.items.map((i) => i.id),
           levels: result.items.map((i) => i.level),
+          matched: result.items.map((i) => i.matched),
           scores: result.items.map((i) => Math.round(i.score * 1000) / 1000),
           chars: result.chars,
           candidates: result.candidates,
