@@ -99,3 +99,34 @@ test('pinnedIds 在相关时提升排名', () => {
   const r = run([a, b], '部署 staging', { limits: { ...limits, mmrLambda: 1, minRel: 0.1, pinnedIds: [pinnedTop.id] } })
   assert.equal(r.items[0].id, pinnedTop.id)
 })
+
+test('同义词扩展：配置后"上线"能召回"部署"', () => {
+  const rows = [row('部署流程', '生产部署需要先验证 staging')]
+  assert.equal(run(rows, '怎么上线').items.length, 0)
+  const r = run(rows, '怎么上线', { limits: { ...limits, minRel: 0.1, synonyms: { 部署: ['上线'] } } })
+  assert.equal(r.items.length, 1)
+})
+
+test('混合检索：零词面重合的形态变体可经 n-gram 命中', () => {
+  const rows = [row('deployment', 'deployment')]
+  const off = run(rows, 'deploying', { limits: { ...limits, minRel: 0.1, semanticWeight: 0 } })
+  const on = run(rows, 'deploying', { limits: { ...limits, minRel: 0.1, semanticWeight: 0.5 } })
+  assert.equal(off.items.length, 0)
+  assert.equal(on.items.length, 1)
+})
+
+test('混合检索：完全无关文本不会靠语义噪声入选', () => {
+  assert.equal(run(CORPUS, 'qwertyuiop', { limits: { ...limits, semanticWeight: 0.8 } }).items.length, 0)
+})
+
+test('注入文本里的密钥被脱敏', () => {
+  const rows = [row('部署', '部署用 token=abcdef1234567890 以及 sk-abcdefghijklmnop1234')]
+  const r = run(rows, '部署 token')
+  assert.ok(r.text.includes('[REDACTED]') && !r.text.includes('abcdef1234567890') && !r.text.includes('sk-abcdefghij'))
+})
+
+test('其他项目的记忆带来源标注', () => {
+  const rows = [row('部署', '部署 staging 验证', { project: 'proj-a' })]
+  const r = plan({ rows, queryText: '部署 staging', currentProject: 'proj-b', currentSession: 's', excludedIds: new Set(), now: NOW, limits })
+  assert.ok(r.text.includes('其他项目'))
+})
