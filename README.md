@@ -26,6 +26,15 @@ cordis.patch.yml    宿主 patch（insert 一行）
 icon.svg            图标
 ```
 
+## v0.2 变化
+
+- **查询增强**：除最新消息外，带上最近 N 条用户消息；提取文件名/标识符/报错名并加权
+- **分词**：`camelCase` / `snake_case` 标识符拆子词
+- **MMR 去重**：避免召回多条近重复记忆
+- **可配置**：`<dsh-home>/storages/memory-recall/config.json`，字段 `enabled / maxItems / maxChars / minRel / mmrLambda / contextTurns`（缺省或越界自动回落/钳制）
+- **可解释**：召回日志记录每条的命中词（`matched`）
+- **测试**：`npm test`，含召回回归集（`test/recall.test.js`）
+
 ## 安装
 
 ```bash
