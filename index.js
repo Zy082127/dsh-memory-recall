@@ -164,6 +164,7 @@ export async function apply(ctx) {
         // 4) 去重：meow seen + 自己的 state + 模型可见历史
         const excluded = new Set()
         for (const id of readMeowInjected(workspace, sessionId)) excluded.add(id)
+        for (const id of cfg.blockedIds) excluded.add(id)
         const own = readSessionState(stateDir, sessionId)
         for (const id of own.injected) excluded.add(id)
 

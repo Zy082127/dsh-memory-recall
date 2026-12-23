@@ -33,6 +33,8 @@ icon.svg            图标
 - **MMR 去重**：避免召回多条近重复记忆
 - **可配置**：`<dsh-home>/storages/memory-recall/config.json`，字段 `enabled / maxItems / maxChars / minRel / mmrLambda / contextTurns`（缺省或越界自动回落/钳制）
 - **可解释**：召回日志记录每条的命中词（`matched`）
+- **预算摘要**：超预算时先截断最低分条目的正文（至少保留 80 字），放不下才丢弃
+- **屏蔽/置顶**：配置 `blockedIds`（永不召回）、`pinnedIds`（相关时得分 ×2）
 - **测试**：`npm test`，含召回回归集（`test/recall.test.js`）
 
 ## 安装

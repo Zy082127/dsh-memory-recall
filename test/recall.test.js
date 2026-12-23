@@ -67,7 +67,7 @@ test('实体加权：文件名字面命中者胜出', () => {
   assert.equal(r.items[0].title, '具体')
 })
 
-test('预算：超 maxChars 时丢弃低分条目，text 不超限', () => {
+test('预算（旧）：超 maxChars 时 text 不超限', () => {
   const rows = [row('部署一', '部署 staging ' + 'x'.repeat(300)), row('部署二', '部署 staging ' + 'y'.repeat(300))]
   const r = run(rows, '部署 staging', { limits: { ...limits, maxChars: 500, mmrLambda: 1, minRel: 0.1 } })
   assert.ok(r.text.length <= 500)
@@ -76,4 +76,26 @@ test('预算：超 maxChars 时丢弃低分条目，text 不超限', () => {
 test('命中词写入 matched，便于解释', () => {
   const r = run(CORPUS, '怎么部署到生产环境')
   assert.ok(r.items[0].matched.length > 0)
+})
+
+test('预算：长记忆被截断而不是整条丢弃', () => {
+  const rows = [row('部署一', '部署 staging ' + 'x'.repeat(600))]
+  const r = run(rows, '部署 staging', { limits: { ...limits, maxChars: 400, minRel: 0.1 } })
+  assert.equal(r.items.length, 1)
+  assert.ok(r.items[0].truncated && r.text.length <= 400 && r.text.includes('…'))
+})
+
+test('预算：连最小保留量都放不下时丢弃', () => {
+  const rows = [row('部署一', '部署 staging ' + 'x'.repeat(600))]
+  const r = run(rows, '部署 staging', { limits: { ...limits, maxChars: 120, minRel: 0.1 } })
+  assert.equal(r.items.length, 0)
+})
+
+test('pinnedIds 在相关时提升排名', () => {
+  const a = row('甲', '部署 staging 验证')
+  const b = row('乙', '部署 staging 验证 部署')
+  const base = run([a, b], '部署 staging', { limits: { ...limits, mmrLambda: 1, minRel: 0.1 } })
+  const pinnedTop = base.items[0].id === a.id ? b : a
+  const r = run([a, b], '部署 staging', { limits: { ...limits, mmrLambda: 1, minRel: 0.1, pinnedIds: [pinnedTop.id] } })
+  assert.equal(r.items[0].id, pinnedTop.id)
 })

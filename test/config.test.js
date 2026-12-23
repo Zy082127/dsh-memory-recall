@@ -13,3 +13,9 @@ test('越界被钳制，maxItems 取整', () => {
   assert.equal(c.mmrLambda, 1)
   assert.equal(c.enabled, false)
 })
+
+test('blockedIds / pinnedIds 只保留非空字符串', () => {
+  const c = sanitizeConfig({ blockedIds: ['a', 1, '', 'b'], pinnedIds: 'x' })
+  assert.deepEqual(c.blockedIds, ['a', 'b'])
+  assert.deepEqual(c.pinnedIds, [])
+})
