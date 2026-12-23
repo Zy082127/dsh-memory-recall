@@ -1,6 +1,6 @@
 # dsh-memory-recall
 
-DSH（DeepSeek Harness）的跨项目记忆召回插件 —— **V0.1 冻结版**。
+DSH（DeepSeek Harness）的跨项目记忆召回插件 —— **v0.2（试用中，`v0.2` 分支）**；稳定基线为 V0.1 冻结版（`main`）。
 
 ## 它做什么
 
@@ -17,13 +17,17 @@ DSH（DeepSeek Harness）的跨项目记忆召回插件 —— **V0.1 冻结版*
 index.js            插件入口（工具注册、召回逻辑接线）
 lib/db.js           记忆库读取
 lib/recall.js       召回与排序
-lib/text.js         分词、相关度
+lib/text.js         分词、BM25、实体提取
+lib/semantic.js     字符 n-gram 向量、同义词扩展
+lib/privacy.js      敏感信息脱敏
+lib/config.js       用户配置读取与校验
 lib/state.js        运行状态
 lib/trust.js        信任/权限判断
 lib/home.js         数据目录定位
 locale/             中英文文案
 cordis.patch.yml    宿主 patch（insert 一行）
 icon.svg            图标
+test/               单元测试与召回回归集（npm test）
 ```
 
 ## v0.2 变化
@@ -55,6 +59,39 @@ dsh plugin --profile web add https://codeload.github.com/Zy082127/dsh-memory-rec
 
 装完需要重启 DSH 才会注册客户端 UI。
 
+## 配置示例
+
+`<dsh-home>/storages/memory-recall/config.json`（全部可选）：
+
+```json
+{
+  "enabled": true,
+  "maxItems": 3,
+  "maxChars": 900,
+  "minRel": 0.45,
+  "mmrLambda": 0.7,
+  "semanticWeight": 0.3,
+  "contextTurns": 2,
+  "synonyms": { "部署": ["上线", "发布"] },
+  "blockedIds": [],
+  "pinnedIds": []
+}
+```
+
+## 试用 v0.2
+
+```bash
+dsh plugin --profile web add https://codeload.github.com/Zy082127/dsh-memory-recall/tar.gz/refs/heads/v0.2
+```
+
+回退：配置里 `"enabled": false`，或重新安装 `main`。
+
+## 已知限制
+
+- 不写 meow 记忆库（主动写入/合并不在范围内）
+- client bar 详情需宿主 UI 支持，未实现
+- 混合检索是本地字符 n-gram，不是神经 embedding
+
 ## 依赖
 
 - DSH 0.2.x（`0.2.1-rc.2` 上验证通过）
@@ -62,4 +99,5 @@ dsh plugin --profile web add https://codeload.github.com/Zy082127/dsh-memory-rec
 
 ## 版本
 
-V0.1 —— 接口已冻结，详见 `V0.1-FROZEN.md`。
+- `main`：V0.1 冻结基线，详见 `V0.1-FROZEN.md`（其 SHA256 仅对应 v0.1 文件）
+- `v0.2`：优化版，包版本 0.2.0
